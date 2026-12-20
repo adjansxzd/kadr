@@ -184,13 +184,29 @@ function analyze(src,sw,sh,objs){
   const L=new Float32Array(n),A=new Float32Array(n),B=new Float32Array(n);let mL=0,mA=0,mB=0;
   for(let i=0;i<n;i++){const r=d[4*i]/255,g=d[4*i+1]/255,b=d[4*i+2]/255;L[i]=.299*r+.587*g+.114*b;A[i]=r-g;B[i]=(r+g)/2-b;mL+=L[i];mA+=A[i];mB+=B[i]}
   mL/=n;mA/=n;mB/=n;
-  const cd=new Float32Array(n),gr=new Float32Array(n);
-  for(let i=0;i<n;i++)cd[i]=Math.hypot(L[i]-mL,(A[i]-mA)*.9,(B[i]-mB)*.9);
+  const cd=new Float32Array(n),gr=new Float32Array(n),GX=new Float32Array(n),GY=new Float32Array(n);
+  const night=mL<.3,wl=night?.45:1,wc=night?1.4:.9;
+  for(let i=0;i<n;i++)cd[i]=Math.hypot((L[i]-mL)*wl,(A[i]-mA)*wc,(B[i]-mB)*wc);
   for(let y=1;y<H-1;y++)for(let x=1;x<W-1;x++){const i=y*W+x;
     const gx=L[i-W+1]+2*L[i+1]+L[i+W+1]-L[i-W-1]-2*L[i-1]-L[i+W-1];
-    const gy=L[i+W-1]+2*L[i+W]+L[i+W+1]-L[i-W-1]-2*L[i-W]-L[i-W+1];gr[i]=Math.hypot(gx,gy)}
-  const c1=norm(blur(blur(cd,W,H,3),W,H,3)),g1=norm(blur(blur(gr,W,H,2),W,H,2));
-  const s=new Float32Array(n);let ms=0;for(let i=0;i<n;i++){s[i]=.55*c1[i]+.45*g1[i];ms+=s[i]}ms/=n;
+    const gy=L[i+W-1]+2*L[i+W]+L[i+W+1]-L[i-W-1]-2*L[i-W]-L[i-W+1];GX[i]=gx;GY[i]=gy;gr[i]=Math.hypot(gx,gy)}
+  // structure: coherent edges (buildings, windows, lines) vs chaotic ones (branches, bushes, noise)
+  const jxx=new Float32Array(n),jyy=new Float32Array(n),jxy=new Float32Array(n);
+  for(let i=0;i<n;i++){jxx[i]=GX[i]*GX[i];jyy[i]=GY[i]*GY[i];jxy[i]=GX[i]*GY[i]}
+  const bxx=blur(jxx,W,H,4),byy=blur(jyy,W,H,4),bxy=blur(jxy,W,H,4),coh=new Float32Array(n);
+  for(let i=0;i<n;i++){const t=bxx[i]+byy[i];coh[i]=t>1e-6?Math.sqrt((bxx[i]-byy[i])**2+4*bxy[i]**2)/t:0}
+  const g0=norm(blur(gr,W,H,2)),clut=new Float32Array(n),tex=new Float32Array(n);
+  for(let i=0;i<n;i++){clut[i]=g0[i]*Math.max(0,.7-coh[i])**1.5;tex[i]=g0[i]*coh[i]}
+  const clutB=blur(clut,W,H,4);{const srt=Array.from(clutB).sort((p,q)=>p-q),p90=srt[Math.floor(n*.9)]+1e-6;for(let i=0;i<n;i++)clutB[i]=Math.min(1,clutB[i]/p90)}norm(tex);
+  // blown highlights / glare (street lamps, overexposed spots)
+  const glare=new Float32Array(n);for(let i=0;i<n;i++)glare[i]=L[i]>.93?1:0;
+  const glB=blur(glare,W,H,3),glH=norm(blur(blur(glare,W,H,8),W,H,8));
+  const c1=norm(blur(blur(cd,W,H,3),W,H,3)),g1=norm(blur(blur(tex,W,H,2),W,H,2));
+  const s=new Float32Array(n);let ms=0;
+  for(let i=0;i<n;i++){s[i]=(.5*c1[i]+.5*g1[i])*Math.max(0,1-.95*clutB[i])*(1-.85*Math.min(1,glB[i]*2.5))*(1-.7*glH[i]);ms+=s[i]}ms/=n;
+  if(night){ // warm lit windows and lights are the heroes of a night shot
+    const wl=new Float32Array(n);for(let i=0;i<n;i++){const r=d[4*i]/255,b=d[4*i+2]/255;wl[i]=L[i]>.35&&L[i]<.93&&r-b>.12?1:0}
+    const wb=norm(blur(wl,W,H,2));for(let i=0;i<n;i++)s[i]+=.9*wb[i]*ms*4}
   for(let i=0;i<n;i++)s[i]=Math.max(0,s[i]-.6*ms);norm(s);
   const ob=(objs||[]).map(o=>({x:o.bbox[0]/sw,y:o.bbox[1]/sh,w:o.bbox[2]/sw,h:o.bbox[3]/sh,wt:(W_OBJ[o.class]??.5)*o.score,name:o.class}))
     .filter(o=>o.wt>.3&&o.w*o.h<.8);
@@ -198,11 +214,9 @@ function analyze(src,sw,sh,objs){
     for(let y=Math.max(0,y0);y<Math.min(H,y1);y++)for(let x=Math.max(0,x0);x<Math.min(W,x1);x++)s[y*W+x]+=o.wt*.9*(1-.5*(((x-cx)/hw)**2+((y-cy)/hh)**2))}
   norm(s);
   const hi=new Float32Array(n);for(let i=0;i<n;i++)hi[i]=s[i]>.5?s[i]:0;
-  // "texture" map: fine detail (sharp, interesting) vs flat areas like plain sky
-  const tex=norm(blur(gr,W,H,1));
   return{W,H,ob,Is:integ((x,y)=>s[y*W+x],W,H),Ih:integ((x,y)=>hi[y*W+x],W,H),
     Ix:integ((x,y)=>hi[y*W+x]*(x+.5),W,H),Iy:integ((x,y)=>hi[y*W+x]*(y+.5),W,H),
-    It:integ((x,y)=>tex[y*W+x],W,H),hor:hough(gr,W,H)};
+    It:integ((x,y)=>tex[y*W+x],W,H),Ic:integ((x,y)=>clutB[y*W+x],W,H),Ig:integ((x,y)=>glare[y*W+x]+.15*glH[y*W+x],W,H),hor:hough(gr,W,H)};
 }
 function scoreCrop(a,x,y,w,h,k){
   const{W,H}=a,R=(I,x0,y0,x1,y1)=>rs(I,W,H,x0,y0,x1,y1),tot=R(a.Is,0,0,W,H)+1e-6;
@@ -211,6 +225,8 @@ function scoreCrop(a,x,y,w,h,k){
   const tx=R(a.It,x,y,x+w,y+h)/area,txAll=R(a.It,0,0,W,H)/(W*H)+1e-6,detail=Math.min(2,tx/txAll)/2;
   const b=Math.max(1,.08*Math.min(w,h)),si=R(a.Is,x+b,y+b,x+w-b,y+h-b),ia=(w-2*b)*(h-2*b);
   const bd=((s-si)/Math.max(1,area-ia))/((s/area)+1e-6);let pen=Math.max(0,bd-1.1)*.5;
+  const clutter=R(a.Ic,x,y,x+w,y+h)/area,clutAll=R(a.Ic,0,0,W,H)/(W*H)+1e-6;pen+=Math.max(0,clutter/clutAll-.6)*.9;
+  const gl=R(a.Ig,x,y,x+w,y+h)/area,glEdge=(R(a.Ig,x,y,x+w,y+h)-R(a.Ig,x+b,y+b,x+w-b,y+h-b))/Math.max(1,area-ia);pen+=Math.min(1.5,gl*8+glEdge*12);
   const why=[];let comp=.2,px=.5,py=.5,sym=false;
   const hs=R(a.Ih,x,y,x+w,y+h);
   if(hs>area*.03){
@@ -230,7 +246,7 @@ function scoreCrop(a,x,y,w,h,k){
   const score=.5*content+.9*dens+.5*detail+1.4*comp-pen+.6*hsc+.35*size;
   if(comp>.6)why.push(sym?'симметрия по центру':'главное на линии третей');
   if(hsc>.5)why.push('горизонт на трети');
-  if(!cut&&pen<.05)why.push('чистые края');
+  if(!cut&&pen<.1)why.push('чистые края, без мусора');
   if(keep)why.push('объект целиком');
   if(k<.45)why.push(`деталь, приближение ×${(1/k).toFixed(1)}`);
   return{x:x/W,y:y/H,w:w/W,h:h/H,k,score,why,px,py};
@@ -239,15 +255,15 @@ function findCrops(a,ar,minK){
   const{W,H}=a;
   let cw,ch;if(W/H>ar){ch=H;cw=H*ar}else{cw=W;ch=W/ar}
   const all=[];
-  for(const k of[1,.8,.64,.52,.42,.34,.27,.22,.18]){
+  for(const k of[.8,.66,.54,.44,.36,.29,.23,.18]){
     if(k<minK)continue;
     const w=cw*k,h=ch*k,steps=k>.6?8:k>.3?14:20,nx=W-w>2?steps:0,ny=H-h>2?steps:0;
     for(let ix=0;ix<=nx;ix++)for(let iy=0;iy<=ny;iy++){
       const x=nx?(W-w)*ix/nx:(W-w)/2,y=ny?(H-h)*iy/ny:(H-h)/2;all.push(scoreCrop(a,x,y,w,h,k))}
   }
   all.sort((p,q)=>q.score-p.score);
-  const iou=(p,q)=>{const ix=Math.max(0,Math.min(p.x+p.w,q.x+q.w)-Math.max(p.x,q.x)),iy=Math.max(0,Math.min(p.y+p.h,q.y+q.h)-Math.max(p.y,q.y)),I=ix*iy;return I/Math.min(p.w*p.h,q.w*q.h)};
-  const list=[];for(const c of all){if(list.every(l=>iou(l,c)<.5))list.push(c);if(list.length===3)break}
+  const iou=(p,q)=>{const ix=Math.max(0,Math.min(p.x+p.w,q.x+q.w)-Math.max(p.x,q.x)),iy=Math.max(0,Math.min(p.y+p.h,q.y+q.h)-Math.max(p.y,q.y)),I=ix*iy;return I/(p.w*p.h+q.w*q.h-I)};
+  const list=[];for(const c of all){if(list.every(l=>iou(l,c)<.3))list.push(c);if(list.length===3)break}
   return list;
 }
 
