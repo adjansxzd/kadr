@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Кадр">
 <title>Кадр — помощник композиции</title>
-<meta name="claude:search" content="Камера-помощник композиции в духе Framed: кнопка скана находит в сцене скрытый кадр, часто далёкую деталь, и показывает его жёлтой рамкой с пунктиром от перекрестия. Наводишь перекрестие на рамку, оно зеленеет, камера сама приближает, переключаясь на телевик, остаётся нажать на спуск. Рамку можно менять за уголок, есть режим готового фото, плёночные фильтры и автосвет.">
+<meta name="claude:search" content="Камера-помощник композиции в духе Framed: кнопка скана (через бесплатный Gemini или встроенные правила) находит в сцене скрытый кадр, часто далёкую деталь, и показывает его жёлтой рамкой с пунктиром от перекрестия. Наводишь перекрестие на рамку, оно зеленеет, камера сама приближает, переключаясь на телевик, остаётся нажать на спуск. Рамку можно менять за уголок, есть режим готового фото, плёночные фильтры и автосвет.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;700;800&display=swap" rel="stylesheet">
 <style>
@@ -26,8 +26,9 @@ header{display:flex;align-items:center;gap:10px;padding:10px 16px 6px}
 header h1{margin:0;font-size:22px;font-weight:800;letter-spacing:-.02em}
 header h1 b{color:var(--acc)}
 #sub{color:var(--dim);font-size:13px;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#bSet{width:44px;height:44px;border:0;border-radius:12px;background:var(--panel);font-size:20px}
 </style>
-<header><h1>Кадр<b>.</b></h1><span id="sub">найди кадр, который не видно глазом</span></header>
+<header><h1>Кадр<b>.</b></h1><span id="sub">найди кадр, который не видно глазом</span><button id="bSet" aria-label="Настройки">⚙</button></header>
 
 <style>
 #stage{position:relative;flex:1;margin:0 8px;border-radius:18px;overflow:hidden;background:#000;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
@@ -109,6 +110,28 @@ header h1 b{color:var(--acc)}
     <button class="big alt" id="bClose">Назад к камере</button>
   </div>
 </div>
+<style>
+#set{position:fixed;inset:0;background:rgba(8,9,10,.97);display:none;flex-direction:column;gap:14px;padding:calc(env(safe-area-inset-top) + 20px) 20px calc(env(safe-area-inset-bottom) + 20px);z-index:7;overflow-y:auto}
+#set h2{margin:0;font-size:24px;font-weight:800}
+#set label{font-weight:700;font-size:14px}
+#set p{margin:0;color:var(--dim);font-size:14px;max-width:46ch}
+#key{width:100%;min-height:48px;border-radius:12px;border:1.5px solid #3a3d3f;background:var(--panel);color:var(--ink);font:16px Manrope,system-ui;padding:0 14px}
+#keyState{font-weight:700;font-size:14px}
+#set .btns{display:flex;gap:8px;flex-wrap:wrap}
+</style>
+<div id="set" role="dialog" aria-label="Настройки">
+  <h2>Настройки</h2>
+  <label for="key">Ключ Gemini API</label>
+  <input id="key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="AIza…">
+  <p>Бесплатный ключ: aistudio.google.com/apikey → Create API key. Ключ хранится только на этом телефоне. Без ключа скан работает по встроенным правилам.</p>
+  <p id="keyState"></p>
+  <label>Максимальное приближение</label>
+  <div class="row" id="zooms"></div>
+  <div class="btns">
+    <button class="big" id="bTest">Сохранить и проверить</button>
+    <button class="big alt" id="bSetClose">Готово</button>
+  </div>
+</div>
 <div id="busy">Обрабатываю…</div>
 
 <script>
@@ -126,7 +149,10 @@ const W_OBJ={person:1,dog:1,cat:1,bird:1,horse:.9,cow:.8,sheep:.8,pizza:1,cake:1
 let ratio=0,look='none',mode='idle',stream=null,model=null,modelState='off';
 let lenses={},curLens=null,scanLens=null;
 let srcW=1,srcH=1,boxes=[],sel=0,aimed=null,prevG=null,lost=0,busy=false,centeredSince=0;
-let outURL=null,outBlob=null,lastCanvas=null;
+let outURL=null,outBlob=null,lastCanvas=null,scanning=false,pend={dx:0,dy:0};
+const store={get(k){try{return localStorage.getItem(k)}catch(e){return null}},set(k,v){try{v==null?localStorage.removeItem(k):localStorage.setItem(k,v)}catch(e){}}};
+let apiKey=store.get('kadr.key')||'',gModel=store.get('kadr.model')||'',maxZoom=+(store.get('kadr.zoom')||3);
+const ZOOMS=[2,3,5];
 
 /* ---------- chips ---------- */
 function chips(el,labels,init,set){el.innerHTML=labels.map((l,i)=>`<button class="chip" data-i="${i}" aria-pressed="${i===init}">${l}</button>`).join('');
@@ -148,8 +174,68 @@ async function loadModel(){
   status();
 }
 function status(){
-  const ai={off:'',loading:' · ИИ загружается…',ready:' · ИИ видит объекты',fail:''}[modelState];
+  const ai=apiKey?' · Gemini':{off:'',loading:' · ИИ загружается…',ready:' · ИИ видит объекты',fail:''}[modelState];
   $('sub').textContent=(mode==='live'?'камера':mode==='photo'?`фото ${srcW}×${srcH}`:'найди кадр, который не видно глазом')+(mode==='idle'?'':ai);
+}
+
+/* ---------- settings ---------- */
+chips($('zooms'),ZOOMS.map(z=>z+'×'),ZOOMS.indexOf(maxZoom),i=>{maxZoom=ZOOMS[i];store.set('kadr.zoom',String(maxZoom))});
+function keyStateText(){$('keyState').textContent=apiKey?('Ключ сохранён'+(gModel?' · модель '+gModel.replace('models/',''):'')):'Ключа нет — работают встроенные правила'}
+$('bSet').onclick=()=>{$('key').value=apiKey;keyStateText();$('set').style.display='flex'};
+$('bSetClose').onclick=()=>{$('set').style.display='none';status()};
+$('bTest').onclick=async()=>{
+  apiKey=$('key').value.trim();store.set('kadr.key',apiKey||null);gModel='';store.set('kadr.model',null);
+  if(!apiKey){keyStateText();return}
+  $('keyState').textContent='Проверяю…';
+  try{await pickModel();keyStateText();$('keyState').textContent+=' · всё работает ✓'}catch(e){$('keyState').textContent='Не получилось: '+e.message}
+};
+
+/* ---------- Gemini: a real model chooses the shot ---------- */
+const GAPI='https://generativelanguage.googleapis.com/v1beta/';
+async function pickModel(){
+  if(gModel)return gModel;
+  const r=await fetch(GAPI+'models?pageSize=200',{headers:{'x-goog-api-key':apiKey}});
+  if(!r.ok)throw new Error(r.status===400||r.status===403?'ключ не подходит':'ошибка '+r.status);
+  const j=await r.json();
+  const ok=(j.models||[]).filter(m=>(m.supportedGenerationMethods||[]).includes('generateContent')&&/gemini-[\d.]+-flash/.test(m.name)&&!/image|tts|audio|live|embed|thinking|computer/.test(m.name));
+  if(!ok.length)throw new Error('нет подходящей модели');
+  const sc=m=>{const v=parseFloat((m.name.match(/gemini-([\d.]+)/)||[0,0])[1]);return v*10-(/lite/.test(m.name)?3:0)-(/preview|exp/.test(m.name)?1.5:0)-(/-\d{3,}$/.test(m.name)?.5:0)};
+  ok.sort((a,b)=>sc(b)-sc(a));gModel=ok[0].name;store.set('kadr.model',gModel);return gModel;
+}
+function frameB64(src,sw,sh){const M=768,s=Math.min(1,M/Math.max(sw,sh)),c=document.createElement('canvas');c.width=Math.round(sw*s);c.height=Math.round(sh*s);
+  c.getContext('2d').drawImage(src,0,0,c.width,c.height);return c.toDataURL('image/jpeg',.82).split(',')[1]}
+function fitBox(y0,x0,y1,x1,sw,sh,ar,zmax){
+  let cx=(x0+x1)/2,cy=(y0+y1)/2,w=Math.max(.02,x1-x0),h=Math.max(.02,y1-y0);
+  const k=sw/(sh*ar);let h1=w*k;if(h1<h){w=h/k}else h=h1;          // exact aspect, grow to contain
+  if(Math.max(w,h)<1/zmax){const f=1/zmax/Math.max(w,h);w*=f;h*=f} // respect zoom limit
+  if(w>1){h/=w;w=1}if(h>1){w/=h;h=1}
+  let x=Math.max(0,Math.min(1-w,cx-w/2)),y=Math.max(0,Math.min(1-h,cy-h/2));
+  return{x,y,w,h,k:Math.max(w,h),px:.5,py:.5};
+}
+async function geminiCrops(src,sw,sh){
+  const model=await pickModel(),ar=arVal(),arTxt=RATIOS[ratio][0];
+  const prompt=`You are a world-class photographer with a refined aesthetic eye (street, architecture, landscape, food, cozy "aesthetic vibe" shots).
+This image is the live view of a phone camera. Find up to 3 of the most beautiful, intentional photographs hidden INSIDE this frame — crops a casual person would miss.
+Look for: a clear subject, clean or calm background, beautiful light and colour, leading lines, symmetry, repetition, layering, framing, negative space.
+Avoid: blown-out lamps and glare, messy bushes and tangled branches, random wall or ground textures, half-cut objects, empty dark areas, blurry or noisy parts, reflections in window glass.
+Rules: each crop must have aspect ratio ${arTxt} (width:height); its width must be at least ${Math.round(1000/maxZoom)} of 1000 (zoom no more than ${maxZoom}x); prefer zoom between 1.3x and ${Math.min(maxZoom,2.5)}x unless a distant subject is clearly the best photo.
+If nothing is worth shooting, return an empty list.
+Return only JSON: {"crops":[{"box_2d":[ymin,xmin,ymax,xmax],"title":"2-4 words in Russian","why":"one short reason in Russian"}]} with coordinates normalized to 0-1000, best first.`;
+  const ctl=new AbortController(),to=setTimeout(()=>ctl.abort(),25000);
+  try{
+    const r=await fetch(GAPI+model+':generateContent',{method:'POST',signal:ctl.signal,headers:{'Content-Type':'application/json','x-goog-api-key':apiKey},
+      body:JSON.stringify({contents:[{parts:[{inline_data:{mime_type:'image/jpeg',data:frameB64(src,sw,sh)}},{text:prompt}]}],
+        generationConfig:{temperature:.4,responseMimeType:'application/json'}})});
+    if(r.status===429)throw new Error('лимит бесплатных запросов — подожди минуту');
+    if(r.status===404){gModel='';store.set('kadr.model',null);throw new Error('модель сменилась — попробуй ещё раз')}
+    if(!r.ok)throw new Error('ошибка Gemini '+r.status);
+    const j=await r.json(),txt=(j.candidates?.[0]?.content?.parts||[]).map(p=>p.text||'').join('');
+    const data=JSON.parse(txt.slice(txt.indexOf('{'),txt.lastIndexOf('}')+1));
+    return(data.crops||[]).filter(c=>Array.isArray(c.box_2d)&&c.box_2d.length===4).slice(0,3).map(c=>{
+      const[y0,x0,y1,x1]=c.box_2d.map(v=>Math.max(0,Math.min(1000,+v))/1000);
+      const b=fitBox(Math.min(y0,y1),Math.min(x0,x1),Math.max(y0,y1),Math.max(x0,x1),sw,sh,ar,maxZoom);
+      b.why=[c.title,c.why].filter(Boolean).map(String);return b});
+  }finally{clearTimeout(to)}
 }
 
 /* ---------- scene analysis ---------- */
@@ -346,19 +432,30 @@ async function openStream(key){
 
 /* ---------- scan ---------- */
 async function scan(){
-  if(busy||mode==='idle')return;busy=true;$('bScan').disabled=true;
+  if(busy||scanning||mode==='idle')return;scanning=true;$('bScan').disabled=true;
   if(aimed)await unaim();
   if(mode==='live'&&curLens==='tele'&&lenses.main){await openStream('main')}
   const src=media();
-  if(mode==='live'){srcW=vid.videoWidth;srcH=vid.videoHeight;tip('Ищу кадр…')}
-  let objs=[];if(model){try{objs=await model.detect(src,12,.4)}catch(e){}}
-  const a=analyze(src,srcW,srcH,objs);
-  const minK=mode==='photo'?Math.min(.5,Math.sqrt(2e6/(srcW*srcH))):.18;
-  boxes=findCrops(a,arVal(),minK);sel=0;scanLens=curLens;
-  if(mode==='live')prevG=gray(vid,srcW,srcH);
+  if(mode==='live'){srcW=vid.videoWidth;srcH=vid.videoHeight;prevG=gray(vid,srcW,srcH);pend={dx:0,dy:0}}
+  boxes=[];$('why').textContent='';draw();
+  let found=null,note='';
+  if(apiKey){
+    tip('Gemini ищет кадр… держи телефон ровно');
+    try{found=await geminiCrops(src,srcW,srcH);if(!found.length)note='Gemini не нашёл тут красивого кадра'}
+    catch(e){note=(e.name==='AbortError'?'Gemini не ответил':e.message)+' · ищу по правилам';found=null}
+  }
+  if(!found||!found.length&&!apiKey){
+    if(!apiKey)tip('Ищу кадр…');
+    let objs=[];if(model){try{objs=await model.detect(src,12,.4)}catch(e){}}
+    const a=analyze(src,srcW,srcH,objs);
+    const minK=mode==='photo'?Math.max(1/maxZoom,Math.min(.5,Math.sqrt(2e6/(srcW*srcH)))):Math.max(.18,1/maxZoom);
+    found=findCrops(a,arVal(),minK);
+  }
+  boxes=found;sel=0;scanLens=curLens;
+  if(mode==='live'){for(const b of boxes){b.x+=pend.dx;b.y+=pend.dy}}
   lost=0;centeredSince=0;showWhy();
-  tip(boxes.length?(mode==='live'?'Наведи перекрестие на рамку':'Зажми фото — посмотри кадр'):'Не нашёл кадр, попробуй ещё');
-  busy=false;$('bScan').disabled=false;draw();
+  tip(note||(boxes.length?(mode==='live'?'Наведи перекрестие на рамку':'Зажми фото — посмотри кадр'):'Не нашёл кадр, попробуй ещё'));
+  scanning=false;$('bScan').disabled=false;draw();
 }
 function showWhy(){const c=boxes[sel];$('why').textContent=c?(boxes.length>1&&!aimed?`Кадр ${sel+1} из ${boxes.length} · `:'')+(c.why.join(' · ')||'сбалансированный кадр'):''}
 $('bScan').onclick=scan;
@@ -433,13 +530,14 @@ stage.addEventListener('contextmenu',e=>e.preventDefault());
 let lastT=0;
 function tick(t){
   if(mode!=='live')return;
-  if(boxes.length&&vid.readyState>=2&&!busy&&t-lastT>90){
+  if((boxes.length||scanning)&&prevG&&vid.readyState>=2&&!busy&&t-lastT>90){
     lastT=t;const g=gray(vid,vid.videoWidth,vid.videoHeight);
     if(prevG&&g.H===prevG.H){const s=shift(prevG,g);
-      if(s.err>38){if(++lost>5){if(aimed)unaim();boxes=[];$('why').textContent='';tip('Сцена сменилась — нажми ✦')}}
+      if(scanning){if(s.err<=38){pend.dx+=s.dx;pend.dy+=s.dy}}
+      else if(s.err>38){if(++lost>5){if(aimed)unaim();boxes=[];$('why').textContent='';tip('Сцена сменилась — нажми ✦')}}
       else{lost=0;for(const b of boxes){b.x=Math.max(-.5,Math.min(1.5-b.w,b.x+s.dx));b.y=Math.max(-.5,Math.min(1.5-b.h,b.y+s.dy))}}}
     prevG=g;
-    const c=boxes[sel];
+    const c=scanning?null:boxes[sel];
     if(c&&!drag){const dx=c.x+c.w/2-.5,dy=c.y+c.h/2-.5,d=Math.hypot(dx,dy);
       if(!aimed){
         if(d<.05){if(!centeredSince)centeredSince=t;tip('Держи так…',true);if(t-centeredSince>450)aim()}
@@ -463,7 +561,7 @@ async function startLive(){
     if(lenses.main&&curLens!=='main')await openStream('main');markLens();
     mode='live';pic.style.display='none';vid.style.display='block';$('empty').style.display='none';
     $('shut').disabled=false;$('bScan').disabled=false;$('bPhoto').textContent='Фото';
-    tip('Нажми ✦, чтобы найти кадр');status();loadModel();requestAnimationFrame(tick);
+    tip('Нажми ✦, чтобы найти кадр');status();if(!apiKey)loadModel();requestAnimationFrame(tick);
   }catch(e){$('msg').textContent='Камера заблокирована в этом окне. Открой приложение по своей ссылке в Safari — или выбери готовое фото, это работает везде.'}
 }
 $('bLive').onclick=startLive;
@@ -480,7 +578,7 @@ $('file').onchange=async e=>{
   srcW=pic.naturalWidth;srcH=pic.naturalHeight;
   vid.style.display='none';pic.style.display='block';$('empty').style.display='none';$('lens').style.display='none';
   $('bPhoto').textContent='Камера';$('shut').disabled=false;$('bScan').disabled=false;status();
-  loadModel();scan();
+  if(!apiKey)loadModel();scan();
 };
 
 /* ---------- export: crop, auto light, looks ---------- */
