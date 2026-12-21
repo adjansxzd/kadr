@@ -153,6 +153,10 @@ let outURL=null,outBlob=null,lastCanvas=null,scanning=false,pend={dx:0,dy:0};
 const store={get(k){try{return localStorage.getItem(k)}catch(e){return null}},set(k,v){try{v==null?localStorage.removeItem(k):localStorage.setItem(k,v)}catch(e){}}};
 let apiKey=store.get('kadr.key')||'',gModel=store.get('kadr.model')||'',maxZoom=+(store.get('kadr.zoom')||3);
 const ZOOMS=[2,3,5];
+const step=t=>store.set('kadr.step',t);
+const lastStep=store.get('kadr.step');step('start');
+addEventListener('error',e=>{store.set('kadr.err',String(e.message||e.error).slice(0,140));try{tip('Ошибка: '+(e.message||e.error))}catch(_){}});
+addEventListener('unhandledrejection',e=>{const m=String(e.reason&&e.reason.message||e.reason).slice(0,140);store.set('kadr.err',m);try{tip('Ошибка: '+m)}catch(_){}});
 
 /* ---------- chips ---------- */
 function chips(el,labels,init,set){el.innerHTML=labels.map((l,i)=>`<button class="chip" data-i="${i}" aria-pressed="${i===init}">${l}</button>`).join('');
@@ -167,10 +171,10 @@ const media=()=>mode==='live'?vid:pic;
 /* ---------- AI objects (optional) ---------- */
 const loadJS=src=>new Promise((ok,no)=>{const s=document.createElement('script');s.src=src;s.onload=ok;s.onerror=no;document.head.appendChild(s)});
 async function loadModel(){
-  if(modelState!=='off')return;modelState='loading';status();
+  if(modelState!=='off'||apiKey)return;modelState='loading';status();step('tf:load');
   try{await loadJS('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js');
     await loadJS('https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js');
-    model=await cocoSsd.load({base:'lite_mobilenet_v2'});modelState='ready'}catch(e){modelState='fail'}
+    model=await cocoSsd.load({base:'lite_mobilenet_v2'});modelState='ready';step('ok')}catch(e){modelState='fail'}
   status();
 }
 function status(){
@@ -194,6 +198,7 @@ $('bTest').onclick=async()=>{
 const GAPI='https://generativelanguage.googleapis.com/v1beta/';
 async function pickModel(){
   if(gModel)return gModel;
+  step('gemini:models');
   const r=await fetch(GAPI+'models?pageSize=200',{headers:{'x-goog-api-key':apiKey}});
   if(!r.ok)throw new Error(r.status===400||r.status===403?'ключ не подходит':'ошибка '+r.status);
   const j=await r.json();
@@ -202,7 +207,7 @@ async function pickModel(){
   const sc=m=>{const v=parseFloat((m.name.match(/gemini-([\d.]+)/)||[0,0])[1]);return v*10-(/lite/.test(m.name)?3:0)-(/preview|exp/.test(m.name)?1.5:0)-(/-\d{3,}$/.test(m.name)?.5:0)};
   ok.sort((a,b)=>sc(b)-sc(a));gModel=ok[0].name;store.set('kadr.model',gModel);return gModel;
 }
-function frameB64(src,sw,sh){const M=768,s=Math.min(1,M/Math.max(sw,sh)),c=document.createElement('canvas');c.width=Math.round(sw*s);c.height=Math.round(sh*s);
+function frameB64(src,sw,sh){const M=640,s=Math.min(1,M/Math.max(sw,sh)),c=document.createElement('canvas');c.width=Math.round(sw*s);c.height=Math.round(sh*s);
   c.getContext('2d').drawImage(src,0,0,c.width,c.height);return c.toDataURL('image/jpeg',.82).split(',')[1]}
 function fitBox(y0,x0,y1,x1,sw,sh,ar,zmax){
   let cx=(x0+x1)/2,cy=(y0+y1)/2,w=Math.max(.02,x1-x0),h=Math.max(.02,y1-y0);
@@ -223,13 +228,14 @@ If nothing is worth shooting, return an empty list.
 Return only JSON: {"crops":[{"box_2d":[ymin,xmin,ymax,xmax],"title":"2-4 words in Russian","why":"one short reason in Russian"}]} with coordinates normalized to 0-1000, best first.`;
   const ctl=new AbortController(),to=setTimeout(()=>ctl.abort(),25000);
   try{
+    step('gemini:send');
     const r=await fetch(GAPI+model+':generateContent',{method:'POST',signal:ctl.signal,headers:{'Content-Type':'application/json','x-goog-api-key':apiKey},
       body:JSON.stringify({contents:[{parts:[{inline_data:{mime_type:'image/jpeg',data:frameB64(src,sw,sh)}},{text:prompt}]}],
         generationConfig:{temperature:.4,responseMimeType:'application/json'}})});
     if(r.status===429)throw new Error('лимит бесплатных запросов — подожди минуту');
     if(r.status===404){gModel='';store.set('kadr.model',null);throw new Error('модель сменилась — попробуй ещё раз')}
     if(!r.ok)throw new Error('ошибка Gemini '+r.status);
-    const j=await r.json(),txt=(j.candidates?.[0]?.content?.parts||[]).map(p=>p.text||'').join('');
+    step('gemini:parse');const j=await r.json(),txt=(j.candidates?.[0]?.content?.parts||[]).map(p=>p.text||'').join('');
     const data=JSON.parse(txt.slice(txt.indexOf('{'),txt.lastIndexOf('}')+1));
     return(data.crops||[]).filter(c=>Array.isArray(c.box_2d)&&c.box_2d.length===4).slice(0,3).map(c=>{
       const[y0,x0,y1,x1]=c.box_2d.map(v=>Math.max(0,Math.min(1000,+v))/1000);
@@ -420,7 +426,7 @@ $('lens').onclick=async e=>{const b=e.target.closest('button');if(!b||busy)retur
   await openStream(b.dataset.k);tip('Нажми ✦, чтобы найти кадр')};
 
 async function openStream(key){
-  const v={width:{ideal:3840},height:{ideal:2160}};
+  const v={width:{ideal:1920},height:{ideal:1440}};
   if(key&&lenses[key])v.deviceId={exact:lenses[key].id};else v.facingMode={ideal:'environment'};
   stopStream();stream=await navigator.mediaDevices.getUserMedia({video:v,audio:false});
   vid.srcObject=stream;await vid.play();
@@ -439,15 +445,16 @@ async function scan(){
   if(mode==='live'){srcW=vid.videoWidth;srcH=vid.videoHeight;prevG=gray(vid,srcW,srcH);pend={dx:0,dy:0}}
   boxes=[];$('why').textContent='';draw();
   let found=null,note='';
+  step('scan:'+(apiKey?'gemini':'rules'));
   if(apiKey){
     tip('Gemini ищет кадр… держи телефон ровно');
-    try{found=await geminiCrops(src,srcW,srcH);if(!found.length)note='Gemini не нашёл тут красивого кадра'}
+    try{found=await geminiCrops(src,srcW,srcH);step('scan:gemini-ok');if(!found.length)note='Gemini не нашёл тут красивого кадра'}
     catch(e){note=(e.name==='AbortError'?'Gemini не ответил':e.message)+' · ищу по правилам';found=null}
   }
   if(!found||!found.length&&!apiKey){
     if(!apiKey)tip('Ищу кадр…');
-    let objs=[];if(model){try{objs=await model.detect(src,12,.4)}catch(e){}}
-    const a=analyze(src,srcW,srcH,objs);
+    let objs=[];if(model&&!apiKey){step('scan:detect');try{objs=await model.detect(src,12,.4)}catch(e){}}
+    step('scan:analyze');const a=analyze(src,srcW,srcH,objs);
     const minK=mode==='photo'?Math.max(1/maxZoom,Math.min(.5,Math.sqrt(2e6/(srcW*srcH)))):Math.max(.18,1/maxZoom);
     found=findCrops(a,arVal(),minK);
   }
@@ -455,7 +462,7 @@ async function scan(){
   if(mode==='live'){for(const b of boxes){b.x+=pend.dx;b.y+=pend.dy}}
   lost=0;centeredSince=0;showWhy();
   tip(note||(boxes.length?(mode==='live'?'Наведи перекрестие на рамку':'Зажми фото — посмотри кадр'):'Не нашёл кадр, попробуй ещё'));
-  scanning=false;$('bScan').disabled=false;draw();
+  scanning=false;$('bScan').disabled=false;draw();step('ok');
 }
 function showWhy(){const c=boxes[sel];$('why').textContent=c?(boxes.length>1&&!aimed?`Кадр ${sel+1} из ${boxes.length} · `:'')+(c.why.join(' · ')||'сбалансированный кадр'):''}
 $('bScan').onclick=scan;
@@ -561,10 +568,11 @@ async function startLive(){
     if(lenses.main&&curLens!=='main')await openStream('main');markLens();
     mode='live';pic.style.display='none';vid.style.display='block';$('empty').style.display='none';
     $('shut').disabled=false;$('bScan').disabled=false;$('bPhoto').textContent='Фото';
-    tip('Нажми ✦, чтобы найти кадр');status();if(!apiKey)loadModel();requestAnimationFrame(tick);
+    step('ok');tip('Нажми ✦, чтобы найти кадр');status();if(!apiKey)loadModel();requestAnimationFrame(tick);
   }catch(e){$('msg').textContent='Камера заблокирована в этом окне. Открой приложение по своей ссылке в Safari — или выбери готовое фото, это работает везде.'}
 }
 $('bLive').onclick=startLive;
+if(lastStep&&lastStep!=='ok'&&lastStep!=='start'){$('msg').textContent='Прошлый раз приложение закрылось на шаге «'+lastStep+'»'+(store.get('kadr.err')?' · '+store.get('kadr.err'):'')+'. Напиши это Claude.'}
 
 /* ---------- photo mode ---------- */
 const openFile=()=>$('file').click();
