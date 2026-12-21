@@ -207,7 +207,7 @@ async function pickModel(){
   const sc=m=>{const v=parseFloat((m.name.match(/gemini-([\d.]+)/)||[0,0])[1]);return v*10-(/lite/.test(m.name)?3:0)-(/preview|exp/.test(m.name)?1.5:0)-(/-\d{3,}$/.test(m.name)?.5:0)};
   ok.sort((a,b)=>sc(b)-sc(a));gModel=ok[0].name;store.set('kadr.model',gModel);return gModel;
 }
-function frameB64(src,sw,sh){const M=640,s=Math.min(1,M/Math.max(sw,sh)),c=document.createElement('canvas');c.width=Math.round(sw*s);c.height=Math.round(sh*s);
+function frameB64(src,sw,sh){const M=768,s=Math.min(1,M/Math.max(sw,sh)),c=document.createElement('canvas');c.width=Math.round(sw*s);c.height=Math.round(sh*s);
   c.getContext('2d').drawImage(src,0,0,c.width,c.height);return c.toDataURL('image/jpeg',.82).split(',')[1]}
 function fitBox(y0,x0,y1,x1,sw,sh,ar,zmax){
   let cx=(x0+x1)/2,cy=(y0+y1)/2,w=Math.max(.02,x1-x0),h=Math.max(.02,y1-y0);
@@ -222,7 +222,8 @@ async function geminiCrops(src,sw,sh){
   const prompt=`You are a world-class photographer with a refined aesthetic eye (street, architecture, landscape, food, cozy "aesthetic vibe" shots).
 This image is the live view of a phone camera. Find up to 3 of the most beautiful, intentional photographs hidden INSIDE this frame — crops a casual person would miss.
 Look for: a clear subject, clean or calm background, beautiful light and colour, leading lines, symmetry, repetition, layering, framing, negative space.
-Avoid: blown-out lamps and glare, messy bushes and tangled branches, random wall or ground textures, half-cut objects, empty dark areas, blurry or noisy parts, reflections in window glass.
+Avoid: blown-out lamps, street lights and glare — never put a bright light source near the edge of a crop; messy bushes and tangled branches; random wall or ground textures; big boring objects that fill half the crop; half-cut people or objects; empty dark areas; blurry, noisy or very dark parts; reflections in window glass.
+Prefer one clear main subject with breathing room around it. Keep the horizon and verticals in mind. In dark scenes prefer zoom of 2x or less, because heavy zoom becomes blurry and noisy.
 Rules: each crop must have aspect ratio ${arTxt} (width:height); its width must be at least ${Math.round(1000/maxZoom)} of 1000 (zoom no more than ${maxZoom}x); prefer zoom between 1.3x and ${Math.min(maxZoom,2.5)}x unless a distant subject is clearly the best photo.
 If nothing is worth shooting, return an empty list.
 Return only JSON: {"crops":[{"box_2d":[ymin,xmin,ymax,xmax],"title":"2-4 words in Russian","why":"one short reason in Russian"}]} with coordinates normalized to 0-1000, best first.`;
@@ -426,7 +427,7 @@ $('lens').onclick=async e=>{const b=e.target.closest('button');if(!b||busy)retur
   await openStream(b.dataset.k);tip('Нажми ✦, чтобы найти кадр')};
 
 async function openStream(key){
-  const v={width:{ideal:1920},height:{ideal:1440}};
+  const v=apiKey?{width:{ideal:3840},height:{ideal:2880}}:{width:{ideal:1920},height:{ideal:1440}};
   if(key&&lenses[key])v.deviceId={exact:lenses[key].id};else v.facingMode={ideal:'environment'};
   stopStream();stream=await navigator.mediaDevices.getUserMedia({video:v,audio:false});
   vid.srcObject=stream;await vid.play();
@@ -448,7 +449,7 @@ async function scan(){
   step('scan:'+(apiKey?'gemini':'rules'));
   if(apiKey){
     tip('Gemini ищет кадр… держи телефон ровно');
-    try{found=await geminiCrops(src,srcW,srcH);step('scan:gemini-ok');if(!found.length)note='Gemini не нашёл тут красивого кадра'}
+    try{found=await geminiCrops(src,srcW,srcH);step('scan:gemini-ok');boxes=found;try{fixGlare(src)}catch(e){}found=boxes;if(!found.length)note='Gemini не нашёл тут красивого кадра'}
     catch(e){note=(e.name==='AbortError'?'Gemini не ответил':e.message)+' · ищу по правилам';found=null}
   }
   if(!found||!found.length&&!apiKey){
@@ -461,6 +462,8 @@ async function scan(){
   boxes=found;sel=0;scanLens=curLens;
   if(mode==='live'){for(const b of boxes){b.x+=pend.dx;b.y+=pend.dy}}
   lost=0;centeredSince=0;showWhy();
+  if(mode==='live'){try{const g=gray(vid,srcW,srcH);let m=0;for(const v of g.g)m+=v;m/=g.g.length;
+    if(m<55)$('why').textContent+=' · Темно: для чёткости сними обычной камерой и открой через «Фото»'}catch(e){}}
   tip(note||(boxes.length?(mode==='live'?'Наведи перекрестие на рамку':'Зажми фото — посмотри кадр'):'Не нашёл кадр, попробуй ещё'));
   scanning=false;$('bScan').disabled=false;draw();step('ok');
 }
@@ -589,6 +592,56 @@ $('file').onchange=async e=>{
   if(!apiKey)loadModel();scan();
 };
 
+/* ---------- quality: sharpest frame, upscale, unsharp mask ---------- */
+const sc=document.createElement('canvas'),sx=sc.getContext('2d',{willReadFrequently:true});
+function sharpness(cv){const W=320,H=Math.max(8,Math.round(W*cv.height/cv.width));sc.width=W;sc.height=H;sx.drawImage(cv,0,0,W,H);
+  const d=sx.getImageData(0,0,W,H).data,L=new Float32Array(W*H);for(let i=0;i<L.length;i++)L[i]=.299*d[4*i]+.587*d[4*i+1]+.114*d[4*i+2];
+  let s=0,s2=0,n=0;for(let y=1;y<H-1;y++)for(let x=1;x<W-1;x++){const i=y*W+x,v=4*L[i]-L[i-1]-L[i+1]-L[i-W]-L[i+W];s+=v;s2+=v*v;n++}
+  return s2/n-(s/n)**2}
+const nextFrame=()=>new Promise(r=>vid.requestVideoFrameCallback?vid.requestVideoFrameCallback(()=>r()):setTimeout(r,60));
+function cropCanvas(src,sw,sh,c0){
+  const c={x:Math.max(0,c0.x),y:Math.max(0,c0.y)};c.w=Math.min(1-c.x,c0.w);c.h=Math.min(1-c.y,c0.h);
+  const cx=c.x*sw,cy=c.y*sh,cw=c.w*sw,ch=c.h*sh,s=Math.min(1,Math.sqrt(16e6/(cw*ch)));
+  const cv=document.createElement('canvas');cv.width=Math.max(1,Math.round(cw*s));cv.height=Math.max(1,Math.round(ch*s));
+  cv.getContext('2d').drawImage(src,cx,cy,cw,ch,0,0,cv.width,cv.height);return cv}
+async function burst(n){
+  let best=null,bs=-1;
+  for(let i=0;i<n;i++){await nextFrame();const c=boxes[sel]||{x:0,y:0,w:1,h:1};
+    const cv=cropCanvas(vid,vid.videoWidth,vid.videoHeight,c),s=sharpness(cv);if(s>bs){bs=s;best=cv}
+    tip(`Серия ${i+1}/${n} — не двигайся`,true)}
+  return best;
+}
+function enhance(cv){
+  const long=Math.max(cv.width,cv.height),up=long<2200?Math.min(2.2,2400/long):1;
+  let out=cv;
+  if(up>1.05){out=document.createElement('canvas');out.width=Math.round(cv.width*up);out.height=Math.round(cv.height*up);
+    const o=out.getContext('2d');o.imageSmoothingEnabled=true;o.imageSmoothingQuality='high';o.drawImage(cv,0,0,out.width,out.height)}
+  const W=out.width,H=out.height,ctx=out.getContext('2d'),im=ctx.getImageData(0,0,W,H),d=im.data;
+  // luminance unsharp mask with a noise threshold: crisper edges, no amplified grain
+  const L=new Float32Array(W*H);for(let i=0;i<L.length;i++)L[i]=.299*d[4*i]+.587*d[4*i+1]+.114*d[4*i+2];
+  const r=up>1.5?2:1,t=new Float32Array(W*H),b=new Float32Array(W*H);
+  for(let y=0;y<H;y++){let acc=0;const o=y*W;for(let x=-r;x<=r;x++)acc+=L[o+Math.max(0,Math.min(W-1,x))];
+    for(let x=0;x<W;x++){t[o+x]=acc/(2*r+1);acc+=L[o+Math.min(W-1,x+r+1)]-L[o+Math.max(0,x-r)]}}
+  for(let x=0;x<W;x++){let acc=0;for(let y=-r;y<=r;y++)acc+=t[Math.max(0,Math.min(H-1,y))*W+x];
+    for(let y=0;y<H;y++){b[y*W+x]=acc/(2*r+1);acc+=t[Math.min(H-1,y+r+1)*W+x]-t[Math.max(0,y-r)*W+x]}}
+  const amt=up>1.5?.9:.6,th=up>1.5?3:4;
+  for(let i=0;i<L.length;i++){const df=L[i]-b[i];if(Math.abs(df)<th)continue;const add=amt*(df-Math.sign(df)*th);
+    d[4*i]+=add;d[4*i+1]+=add;d[4*i+2]+=add}
+  ctx.putImageData(im,0,0);return out;
+}
+function glareEdge(a,b){const{W,H}=a,x=b.x*W,y=b.y*H,w=b.w*W,h=b.h*H,bd=Math.max(1,.1*Math.min(w,h));
+  const all=rs(a.Ig,W,H,x,y,x+w,y+h),inner=rs(a.Ig,W,H,x+bd,y+bd,x+w-bd,y+h-bd);
+  return (all-inner)/Math.max(1,w*h-(w-2*bd)*(h-2*bd))+.3*all/(w*h)}
+function fixGlare(src){
+  if(!boxes.length)return;const a=analyze(src,srcW,srcH,[]);
+  for(const b of boxes){let g0=glareEdge(a,b);if(g0<.01)continue;let best={g:g0,x:b.x,y:b.y,w:b.w,h:b.h};
+    for(const f of[1,.9,.8,.72])for(let i=-5;i<=5;i++)for(let j=-5;j<=5;j++){
+      const w=b.w*f,h=b.h*f,x=Math.max(0,Math.min(1-w,b.x+b.w*(1-f)/2+i*.05*b.w)),y=Math.max(0,Math.min(1-h,b.y+b.h*(1-f)/2+j*.05*b.h));
+      const g=glareEdge(a,{x,y,w,h})+.006*Math.hypot(i,j)+.015*(1-f)*10;if(g<best.g)best={g,x,y,w,h}}
+    Object.assign(b,{x:best.x,y:best.y,w:best.w,h:best.h,k:Math.max(best.w,best.h)});
+    if(best.g<g0*.7)b.why=[...(b.why||[]),'засвет убран с края']}
+}
+
 /* ---------- export: crop, auto light, looks ---------- */
 function curve(x,k){return x<.5?.5*Math.pow(2*x,k):1-.5*Math.pow(2*(1-x),k)}
 function luts(lk,lo,hi){
@@ -631,13 +684,19 @@ async function render(base){
   $('busy').style.display='none';
 }
 async function save(){
-  const src=media(),sw=mode==='live'?vid.videoWidth:srcW,sh=mode==='live'?vid.videoHeight:srcH;
-  const c0=boxes[sel]||{x:0,y:0,w:1,h:1},c={x:Math.max(0,c0.x),y:Math.max(0,c0.y)};c.w=Math.min(1-c.x,c0.w);c.h=Math.min(1-c.y,c0.h);
-  const cx=c.x*sw,cy=c.y*sh,cw=c.w*sw,ch=c.h*sh,s=Math.min(1,Math.sqrt(16e6/(cw*ch)));
-  const cv=document.createElement('canvas');cv.width=Math.max(1,Math.round(cw*s));cv.height=Math.max(1,Math.round(ch*s));
-  cv.getContext('2d').drawImage(src,cx,cy,cw,ch,0,0,cv.width,cv.height);
-  if(mode==='live'){const fl=$('flash');fl.style.opacity=.8;setTimeout(()=>fl.style.opacity=0,90)}
-  lastCanvas=cv;syncLooks();render(cv);
+  if(busy)return;busy=true;$('shut').disabled=true;
+  try{
+    let cv;
+    if(mode==='live'){
+      const fl=$('flash');fl.style.opacity=.5;setTimeout(()=>fl.style.opacity=0,90);
+      cv=await burst(7);
+    }else cv=cropCanvas(pic,srcW,srcH,boxes[sel]||{x:0,y:0,w:1,h:1});
+    $('busy').style.display='flex';await new Promise(r=>setTimeout(r,30));
+    lastCanvas=enhance(cv);syncLooks();
+  }catch(e){tip('Не получилось снять кадр');busy=false;$('shut').disabled=false;$('busy').style.display='none';return}
+  busy=false;$('shut').disabled=false;
+  await render(lastCanvas);
+  if(mode==='live'&&aimed)tip('Кадр пойман — снимай',true);
 }
 $('shut').onclick=save;
 $('bClose').onclick=()=>{$('sheet').style.display='none'};
